@@ -18,17 +18,15 @@
  * Core library functions and hooks for local_courseicons.
  *
  * @package    local_courseicons
- * @copyright  2026 Yeison Díaz
+ * @copyright  2026 EduPlugins Studio
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
 declare(strict_types=1);
 
-
-
 /**
- * Injects CSS and Preloads globally.
- * Consolidates instant loading by eliminating transitions or unnecessary hidden code.
+ * Injects structural anti-FOUC CSS and the JSON icon map into the course head.
+ * Filters module icons by per-user visibility and limits defaults/globals to modules used in the course.
  *
  * @return string
  */
@@ -36,51 +34,47 @@ function local_courseicons_standard_head_html(): string {
     global $COURSE, $DB;
     static $alreadyinjected = false;
 
-    if ($alreadyinjected || empty($COURSE->id) || $COURSE->id <= 1) {
+    if (($alreadyinjected && !(defined('PHPUNIT_TEST') && PHPUNIT_TEST)) || empty($COURSE->id) || $COURSE->id <= 1) {
+        return '';
+    }
+
+    if (!can_access_course($COURSE, null, '', true)) {
         return '';
     }
 
     $cache = cache::make('local_courseicons', 'course_css');
-    $cachedhtml = $cache->get($COURSE->id);
-    if ($cachedhtml !== false) {
+    $cached = $cache->get($COURSE->id);
+    if ($cached === 'empty') {
         $alreadyinjected = true;
-        return $cachedhtml === 'empty' ? '' : $cachedhtml;
-    }
-
-    $records = $DB->get_records('local_courseicons', ['courseid' => $COURSE->id]);
-    $defaults = $DB->get_records('local_courseicons_def', ['courseid' => $COURSE->id]);
-    $globals = $DB->get_records('local_courseicons_global');
-    if (empty($records) && empty($defaults) && empty($globals)) {
-        $cache->set($COURSE->id, 'empty');
         return '';
     }
 
-    $alreadyinjected = true;
-    $fs = get_file_storage();
-    $css = "\n<!-- local_courseicons CSS -->\n<style type=\"text/css\">\n";
+    if (!is_array($cached) || ($cached['v'] ?? 0) !== 3) {
+        $records = $DB->get_records('local_courseicons', ['courseid' => $COURSE->id]);
+        $defaults = $DB->get_records('local_courseicons_def', ['courseid' => $COURSE->id]);
+        $globals = $DB->get_records('local_courseicons_global');
 
-    $selectorsbg = [];
-    $selectorsicon = [];
-    $selectorsheadericon = [];
-    $selectorstileicon = [];
-    $selectorstilecontainer = [];
-    $dynamiccontent = '';
+        if (empty($records) && empty($defaults) && empty($globals)) {
+            $cache->set($COURSE->id, 'empty');
+            $alreadyinjected = true;
+            return '';
+        }
 
-    $icondata = [];
-    $defaultdata = [];
-    $globaldata = [];
+        $fs = get_file_storage();
+        $globaldata = [];
+        $defaultdata = [];
+        $moduledata = [];
 
-    // Process globals first (lowest specificity).
-    foreach ($globals as $globalrecord) {
+        // Process globals first (lowest specificity).
         $syscontext = context_system::instance();
-        $files = $fs->get_area_files($syscontext->id, 'local_courseicons', 'globalicon', $globalrecord->id, 'id', false);
-        if (!empty($files)) {
-            $file = reset($files);
-            if ($file->get_filesize() <= 102400) {
-                $mimetype = $file->get_mimetype();
-                $base64 = base64_encode($file->get_content());
-                $url = "data:{$mimetype};base64,{$base64}";
-            } else {
+        foreach ($globals as $globalrecord) {
+            $modname = clean_param($globalrecord->modname, PARAM_ALPHANUMEXT);
+            if ($modname === '') {
+                continue;
+            }
+            $files = $fs->get_area_files($syscontext->id, 'local_courseicons', 'globalicon', $globalrecord->id, 'id', false);
+            if (!empty($files)) {
+                $file = reset($files);
                 $murl = moodle_url::make_pluginfile_url(
                     $syscontext->id,
                     'local_courseicons',
@@ -90,56 +84,20 @@ function local_courseicons_standard_head_html(): string {
                     $file->get_filename()
                 );
                 $murl->param('t', $globalrecord->timemodified);
-                $url = $murl->out(false);
+                $globaldata[] = ['modname' => $modname, 'url' => $murl->out(false)];
             }
-
-            $modname = $globalrecord->modname;
-            $globaldata[] = ['modname' => $modname, 'url' => $url];
-
-            // Group selectors for static rules.
-            $selectorsbg[] = ".path-course-view .activity-item.modtype_{$modname} .activityiconcontainer, " .
-                ".path-mod-{$modname} .activity-item.modtype_{$modname} .activityiconcontainer";
-            $selectorsbg[] = ".path-course-view li.activity.{$modname} .activityiconcontainer";
-            $selectorsbg[] = ".path-course-view li.subtile.{$modname} .tile-icon";
-            $selectorsbg[] = ".path-mod-{$modname} .page-header-image .activityiconcontainer";
-            $selectorsbg[] = ".path-mod-{$modname} .page-header-headings .activityiconcontainer";
-
-            $selicon = [
-                ".path-course-view .activity-item.modtype_{$modname} .activityiconcontainer img, " .
-                ".path-mod-{$modname} .activity-item.modtype_{$modname} .activityiconcontainer img",
-                ".path-course-view li.activity.{$modname} .activityiconcontainer img",
-                ".path-course-view li.activity.{$modname} .activityinstance > a > img.activityicon",
-                ".path-course-view li.activity.{$modname} .activityinstance > a > img.icon",
-            ];
-            $selectorsicon = array_merge($selectorsicon, $selicon);
-
-            $selheader = [
-                ".path-mod-{$modname} .page-header-image img",
-                ".path-mod-{$modname} .page-header-headings img.activityicon",
-            ];
-            $selectorsheadericon = array_merge($selectorsheadericon, $selheader);
-
-            $seltile = [".path-course-view li.subtile.{$modname} .tile-icon img"];
-            $selectorstileicon = array_merge($selectorstileicon, $seltile);
-
-            $selectorstilecontainer[] = ".path-course-view li.subtile.{$modname} .tile-icon";
-
-            $dynamiccontent .= implode(', ', $selicon) . ", " . implode(', ', $selheader) .
-                ", " . implode(', ', $seltile) . " { content: url('{$url}') !important; }\n";
         }
-    }
 
-    // Process defaults next (so individual overrides them if they have same specificity).
-    foreach ($defaults as $defrecord) {
+        // Process course defaults next.
         $coursecontext = context_course::instance($COURSE->id);
-        $files = $fs->get_area_files($coursecontext->id, 'local_courseicons', 'defaulticon', $defrecord->id, 'id', false);
-        if (!empty($files)) {
-            $file = reset($files);
-            if ($file->get_filesize() <= 102400) {
-                $mimetype = $file->get_mimetype();
-                $base64 = base64_encode($file->get_content());
-                $url = "data:{$mimetype};base64,{$base64}";
-            } else {
+        foreach ($defaults as $defrecord) {
+            $modname = clean_param($defrecord->modname, PARAM_ALPHANUMEXT);
+            if ($modname === '') {
+                continue;
+            }
+            $files = $fs->get_area_files($coursecontext->id, 'local_courseicons', 'defaulticon', $defrecord->id, 'id', false);
+            if (!empty($files)) {
+                $file = reset($files);
                 $murl = moodle_url::make_pluginfile_url(
                     $coursecontext->id,
                     'local_courseicons',
@@ -149,61 +107,21 @@ function local_courseicons_standard_head_html(): string {
                     $file->get_filename()
                 );
                 $murl->param('t', $defrecord->timemodified);
-                $url = $murl->out(false);
+                $defaultdata[] = ['modname' => $modname, 'url' => $murl->out(false)];
+            }
+        }
+
+        // Process individual module icons.
+        foreach ($records as $record) {
+            $cmid = (int)$record->cmid;
+            $modcontext = context_module::instance($cmid, IGNORE_MISSING);
+            if (!$modcontext) {
+                continue;
             }
 
-            $modname = $defrecord->modname;
-            $defaultdata[] = ['modname' => $modname, 'url' => $url];
-
-            // Group selectors for static rules.
-            $selectorsbg[] = ".path-course-view .activity-item.modtype_{$modname} .activityiconcontainer, " .
-                ".path-mod-{$modname} .activity-item.modtype_{$modname} .activityiconcontainer";
-            $selectorsbg[] = ".path-course-view li.activity.{$modname} .activityiconcontainer";
-            $selectorsbg[] = ".path-course-view li.subtile.{$modname} .tile-icon";
-            $selectorsbg[] = ".path-mod-{$modname} .page-header-image .activityiconcontainer";
-            $selectorsbg[] = ".path-mod-{$modname} .page-header-headings .activityiconcontainer";
-
-            $selicon = [
-                ".path-course-view .activity-item.modtype_{$modname} .activityiconcontainer img, " .
-                ".path-mod-{$modname} .activity-item.modtype_{$modname} .activityiconcontainer img",
-                ".path-course-view li.activity.{$modname} .activityiconcontainer img",
-                ".path-course-view li.activity.{$modname} .activityinstance > a > img.activityicon",
-                ".path-course-view li.activity.{$modname} .activityinstance > a > img.icon",
-            ];
-            $selectorsicon = array_merge($selectorsicon, $selicon);
-
-            $selheader = [
-                ".path-mod-{$modname} .page-header-image img",
-                ".path-mod-{$modname} .page-header-headings img.activityicon",
-            ];
-            $selectorsheadericon = array_merge($selectorsheadericon, $selheader);
-
-            $seltile = [".path-course-view li.subtile.{$modname} .tile-icon img"];
-            $selectorstileicon = array_merge($selectorstileicon, $seltile);
-
-            $selectorstilecontainer[] = ".path-course-view li.subtile.{$modname} .tile-icon";
-
-            $dynamiccontent .= implode(', ', $selicon) . ", " . implode(', ', $selheader) .
-                ", " . implode(', ', $seltile) . " { content: url('{$url}') !important; }\n";
-        }
-    }
-
-    foreach ($records as $record) {
-        $modcontext = context_module::instance($record->cmid, IGNORE_MISSING);
-        if (!$modcontext) {
-            continue;
-        }
-
-        $files = $fs->get_area_files($modcontext->id, 'local_courseicons', 'activityicon', 0, 'id', false);
-
-        if (!empty($files)) {
-            $file = reset($files);
-            // Limit Base64 encoding to 100KB to avoid massive HTML payloads.
-            if ($file->get_filesize() <= 102400) {
-                $mimetype = $file->get_mimetype();
-                $base64 = base64_encode($file->get_content());
-                $url = "data:{$mimetype};base64,{$base64}";
-            } else {
+            $files = $fs->get_area_files($modcontext->id, 'local_courseicons', 'activityicon', 0, 'id', false);
+            if (!empty($files)) {
+                $file = reset($files);
                 $murl = moodle_url::make_pluginfile_url(
                     $modcontext->id,
                     'local_courseicons',
@@ -213,71 +131,163 @@ function local_courseicons_standard_head_html(): string {
                     $file->get_filename()
                 );
                 $murl->param('t', $record->timemodified);
-                $url = $murl->out(false);
+                $moduledata[$cmid] = $murl->out(false);
             }
+        }
 
-            $cmid = $record->cmid;
-            $icondata[] = ['cmid' => $cmid, 'url' => $url];
+        if (empty($globaldata) && empty($defaultdata) && empty($moduledata)) {
+            $cache->set($COURSE->id, 'empty');
+            $alreadyinjected = true;
+            return '';
+        }
 
-            // Group selectors for static rules.
-            $selectorsbg[] = ".path-course-view .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer, " .
-                ".path-mod .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer";
-            $selectorsbg[] = ".path-course-view #module-{$cmid} .activityiconcontainer";
-            $selectorsbg[] = ".path-course-view li.subtile#module-{$cmid} .tile-icon";
-            $selectorsbg[] = ".path-course-view li.subtile[data-id=\"{$cmid}\"] .tile-icon";
-            $selectorsbg[] = ".path-mod.cmid-{$cmid} .page-header-image .activityiconcontainer";
-            $selectorsbg[] = ".path-mod.cmid-{$cmid} .page-header-headings .activityiconcontainer";
+        $cached = [
+            'v' => 3,
+            'globals' => $globaldata,
+            'defaults' => $defaultdata,
+            'modules' => $moduledata,
+        ];
+        $cache->set($COURSE->id, $cached);
+    }
 
-            $selicon = [
-                ".path-course-view .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer img, " .
-                ".path-mod .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer img",
-                ".path-course-view #module-{$cmid} .activityiconcontainer img",
-                ".path-course-view #module-{$cmid} .activityinstance > a > img.activityicon",
-                ".path-course-view #module-{$cmid} .activityinstance > a > img.icon",
-            ];
-            $selectorsicon = array_merge($selectorsicon, $selicon);
+    $alreadyinjected = true;
 
-            $selheader = [
-                ".path-mod.cmid-{$cmid} .page-header-image img",
-                ".path-mod.cmid-{$cmid} .page-header-headings img.activityicon",
-            ];
-            $selectorsheadericon = array_merge($selectorsheadericon, $selheader);
+    $modinfo = get_fast_modinfo($COURSE);
+    $usedmods = $modinfo->get_used_module_names();
 
-            $seltile = [
-                ".path-course-view li.subtile#module-{$cmid} .tile-icon img",
-                ".path-course-view li.subtile[data-id=\"{$cmid}\"] .tile-icon img",
-            ];
-            $selectorstileicon = array_merge($selectorstileicon, $seltile);
-
-            $selectorstilecontainer[] = ".path-course-view li.subtile#module-{$cmid} .tile-icon";
-            $selectorstilecontainer[] = ".path-course-view li.subtile[data-id=\"{$cmid}\"] .tile-icon";
-
-            // Dynamic rule (unique URL per cmid).
-            $dynamiccontent .= implode(', ', $selicon) . ", " . implode(', ', $selheader) .
-                ", " . implode(', ', $seltile) . " { content: url('{$url}') !important; }\n";
+    $defaultmods = [];
+    $defaultdata = [];
+    foreach (($cached['defaults'] ?? []) as $defitem) {
+        $modname = clean_param((string)($defitem['modname'] ?? ''), PARAM_ALPHANUMEXT);
+        if ($modname !== '' && isset($usedmods[$modname])) {
+            $defaultdata[] = ['modname' => $modname, 'url' => $defitem['url']];
+            $defaultmods[$modname] = true;
         }
     }
 
+    $globaldata = [];
+    foreach (($cached['globals'] ?? []) as $globitem) {
+        $modname = clean_param((string)($globitem['modname'] ?? ''), PARAM_ALPHANUMEXT);
+        if ($modname !== '' && isset($usedmods[$modname]) && !isset($defaultmods[$modname])) {
+            $globaldata[] = ['modname' => $modname, 'url' => $globitem['url']];
+        }
+    }
+
+    // Filter individual module icons by current user visibility to avoid leaking hidden activities.
+    $icondata = [];
+    if (!empty($cached['modules'])) {
+        foreach ($cached['modules'] as $cmid => $url) {
+            $cmid = (int)$cmid;
+            if (!empty($modinfo->cms[$cmid]) && $modinfo->cms[$cmid]->uservisible) {
+                $icondata[] = ['cmid' => $cmid, 'url' => $url];
+            }
+        }
+    }
+
+    if (empty($globaldata) && empty($defaultdata) && empty($icondata)) {
+        return '';
+    }
+
+    $selectorsbg = [];
+    $selectorsicon = [];
+    $selectorsheadericon = [];
+    $selectorstileicon = [];
+    $selectorstilecontainer = [];
+
+    foreach (array_merge($globaldata, $defaultdata) as $moditem) {
+        $modname = $moditem['modname'];
+
+        $selectorsbg[] = ".path-course-view .activity-item.modtype_{$modname} .activityiconcontainer";
+        $selectorsbg[] = ".path-course-section .activity-item.modtype_{$modname} .activityiconcontainer";
+        $selectorsbg[] = ".path-mod-{$modname} .activity-item.modtype_{$modname} .activityiconcontainer";
+        $selectorsbg[] = ".path-course-view li.activity.{$modname} .activityiconcontainer";
+        $selectorsbg[] = ".path-course-section li.activity.{$modname} .activityiconcontainer";
+        $selectorsbg[] = ".path-course-view li.subtile.{$modname} .tile-icon";
+        $selectorsbg[] = ".path-mod-{$modname} .page-header-image .activityiconcontainer";
+        $selectorsbg[] = ".path-mod-{$modname} .page-header-headings .activityiconcontainer";
+
+        $selectorsicon[] = ".path-course-view .activity-item.modtype_{$modname} .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-section .activity-item.modtype_{$modname} .activityiconcontainer img";
+        $selectorsicon[] = ".path-mod-{$modname} .activity-item.modtype_{$modname} .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-view li.activity.{$modname} .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-section li.activity.{$modname} .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-view li.activity.{$modname} .activityinstance > a > img.activityicon";
+        $selectorsicon[] = ".path-course-section li.activity.{$modname} .activityinstance > a > img.activityicon";
+        $selectorsicon[] = ".path-course-view li.activity.{$modname} .activityinstance > a > img.icon";
+        $selectorsicon[] = ".path-course-section li.activity.{$modname} .activityinstance > a > img.icon";
+
+        $selectorsheadericon[] = ".path-mod-{$modname} .page-header-image img";
+        $selectorsheadericon[] = ".path-mod-{$modname} .page-header-headings img.activityicon";
+
+        $selectorstileicon[] = ".path-course-view li.subtile.{$modname} .tile-icon img";
+        $selectorstilecontainer[] = ".path-course-view li.subtile.{$modname} .tile-icon";
+    }
+
+    foreach ($icondata as $item) {
+        $cmid = (int)$item['cmid'];
+
+        $selectorsbg[] = ".path-course-view .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer";
+        $selectorsbg[] = ".path-course-section .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer";
+        $selectorsbg[] = ".path-mod .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer";
+        $selectorsbg[] = ".path-course-view #module-{$cmid} .activityiconcontainer";
+        $selectorsbg[] = ".path-course-section #module-{$cmid} .activityiconcontainer";
+        $selectorsbg[] = ".path-course-view li.subtile#module-{$cmid} .tile-icon";
+        $selectorsbg[] = ".path-course-view li.subtile[data-id=\"{$cmid}\"] .tile-icon";
+        $selectorsbg[] = ".path-mod.cmid-{$cmid} .page-header-image .activityiconcontainer";
+        $selectorsbg[] = ".path-mod.cmid-{$cmid} .page-header-headings .activityiconcontainer";
+
+        $selectorsicon[] = ".path-course-view .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-section .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer img";
+        $selectorsicon[] = ".path-mod .activity-item[data-id=\"{$cmid}\"] .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-view #module-{$cmid} .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-section #module-{$cmid} .activityiconcontainer img";
+        $selectorsicon[] = ".path-course-view #module-{$cmid} .activityinstance > a > img.activityicon";
+        $selectorsicon[] = ".path-course-section #module-{$cmid} .activityinstance > a > img.activityicon";
+        $selectorsicon[] = ".path-course-view #module-{$cmid} .activityinstance > a > img.icon";
+        $selectorsicon[] = ".path-course-section #module-{$cmid} .activityinstance > a > img.icon";
+
+        $selectorsheadericon[] = ".path-mod.cmid-{$cmid} .page-header-image img";
+        $selectorsheadericon[] = ".path-mod.cmid-{$cmid} .page-header-headings img.activityicon";
+
+        $selectorstileicon[] = ".path-course-view li.subtile#module-{$cmid} .tile-icon img";
+        $selectorstileicon[] = ".path-course-view li.subtile[data-id=\"{$cmid}\"] .tile-icon img";
+
+        $selectorstilecontainer[] = ".path-course-view li.subtile#module-{$cmid} .tile-icon";
+        $selectorstilecontainer[] = ".path-course-view li.subtile[data-id=\"{$cmid}\"] .tile-icon";
+    }
+
+    $selectorspending = array_map(
+        static fn(string $selector): string => $selector . ':not([data-courseicon-ready="1"])',
+        array_merge($selectorsicon, $selectorsheadericon, $selectorstileicon)
+    );
+
+    $output = "\n<!-- local_courseicons -->\n<style>\n";
     if (!empty($selectorsbg)) {
-        // Output grouped static rules once.
-        $css .= implode(",\n", $selectorsbg) . " {\n" .
+        $output .= "@keyframes local-courseicons-reveal {\n" .
+            "    to {\n" .
+            "        opacity: 1;\n" .
+            "    }\n}\n\n";
+        $output .= implode(",\n", $selectorspending) . " {\n" .
+            "    opacity: 0;\n" .
+            "    animation: local-courseicons-reveal 0s 2s forwards;\n}\n\n";
+        $output .= implode(",\n", $selectorsbg) . " {\n" .
             "    background-color: transparent !important;\n" .
             "    background: transparent !important;\n" .
             "    box-shadow: none !important;\n" .
             "    border: none !important;\n}\n\n";
-        $css .= implode(",\n", $selectorsicon) . " {\n" .
+        $output .= implode(",\n", $selectorsicon) . " {\n" .
             "    object-fit: contain !important;\n" .
             "    width: 50px !important;\n" .
             "    height: 50px !important;\n" .
             "    filter: none !important;\n" .
             "    border-radius: 0 !important;\n}\n\n";
-        $css .= implode(",\n", $selectorsheadericon) . " {\n" .
+        $output .= implode(",\n", $selectorsheadericon) . " {\n" .
             "    object-fit: contain !important;\n" .
             "    width: 50px !important;\n" .
             "    height: 50px !important;\n" .
             "    filter: none !important;\n" .
             "    border-radius: 0 !important;\n}\n\n";
-        $css .= implode(",\n", $selectorstileicon) . " {\n" .
+        $output .= implode(",\n", $selectorstileicon) . " {\n" .
             "    object-fit: contain !important;\n" .
             "    width: 100% !important;\n" .
             "    height: 110px !important;\n" .
@@ -285,24 +295,40 @@ function local_courseicons_standard_head_html(): string {
             "    padding: 0 !important;\n" .
             "    margin: 0 !important;\n" .
             "    max-width: none !important;\n}\n\n";
-        $css .= implode(",\n", $selectorstilecontainer) . " {\n" .
+        $output .= implode(",\n", $selectorstilecontainer) . " {\n" .
             "    display: flex !important;\n" .
             "    justify-content: center !important;\n" .
             "    align-items: center !important;\n" .
-            "    width: 100% !important;\n}\n\n";
-        $css .= $dynamiccontent;
+            "    width: 100% !important;\n}\n";
+    }
+    $output .= "</style>\n";
+
+    $jsondata = json_encode(
+        ['icons' => $icondata, 'defaults' => $defaultdata, 'globals' => $globaldata],
+        JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+    );
+    $output .= "<script id=\"local-courseicons-data\" type=\"application/json\">{$jsondata}</script>\n";
+
+    if (!(defined('PHPUNIT_TEST') && PHPUNIT_TEST)) {
+        local_courseicons_require_swapper();
     }
 
-    $css .= "</style>\n";
-    if (!empty($icondata) || !empty($defaultdata) || !empty($globaldata)) {
-        $jsondata = json_encode(['icons' => $icondata, 'defaults' => $defaultdata, 'globals' => $globaldata]);
-        $css .= "<script id=\"local-courseicons-data\" type=\"application/json\">{$jsondata}</script>\n";
+    return $output;
+}
+
+/**
+ * Ensures the swapper AMD module is queued once per page request.
+ */
+function local_courseicons_require_swapper(): void {
+    global $PAGE;
+
+    static $jsloaded = false;
+    if ($jsloaded) {
+        return;
     }
-    $finalhtml = $css;
+    $jsloaded = true;
 
-    $cache->set($COURSE->id, $finalhtml);
-
-    return $finalhtml;
+    $PAGE->requires->js_call_amd('local_courseicons/swapper', 'init');
 }
 
 /**
@@ -326,22 +352,19 @@ function local_courseicons_before_standard_html_head(): string {
  * @param \global_navigation $navigation
  */
 function local_courseicons_extend_navigation(global_navigation $navigation): void {
-    global $PAGE, $COURSE, $DB;
+    global $PAGE, $COURSE;
 
-    if (empty($COURSE->id) || $COURSE->id <= 1) {
+    if (empty($COURSE->id) || $COURSE->id <= 1 || !can_access_course($COURSE, null, '', true)) {
         return;
     }
 
-    // Add plugin namespace class to body to satisfy Moodle CSS namespacing requirements.
-
-    static $jsloaded = false;
-    if ($jsloaded) {
+    $cached = cache::make('local_courseicons', 'course_css')->get($COURSE->id);
+    if ($cached === 'empty') {
         return;
     }
-    $jsloaded = true;
 
     // Trigger the AMD module which will read its data from the JSON script injected by standard_head_html.
-    $PAGE->requires->js_call_amd('local_courseicons/swapper', 'init');
+    local_courseicons_require_swapper();
 }
 
 /**
@@ -372,7 +395,7 @@ function local_courseicons_extend_navigation_course(
 }
 
 /**
- * Serves the custom activity icons files.
+ * Serves the custom activity icons files securely.
  *
  * @param \stdClass $course
  * @param \cm_info $cm
@@ -391,22 +414,18 @@ function local_courseicons_pluginfile(
     $forcedownload,
     array $options = []
 ) {
-    if (
-        $context->contextlevel != CONTEXT_MODULE &&
-        $context->contextlevel != CONTEXT_COURSE &&
-        $context->contextlevel != CONTEXT_SYSTEM
-    ) {
-        return false;
-    }
+    global $CFG;
 
-    if ($filearea !== 'activityicon' && $filearea !== 'defaulticon' && $filearea !== 'globalicon') {
-        return false;
-    }
-
-    if ($context->contextlevel == CONTEXT_MODULE) {
+    if ($context->contextlevel == CONTEXT_MODULE && $filearea === 'activityicon') {
         require_course_login($course, true, $cm);
-    } else if ($context->contextlevel == CONTEXT_COURSE) {
+    } else if ($context->contextlevel == CONTEXT_COURSE && $filearea === 'defaulticon') {
         require_course_login($course);
+    } else if ($context->contextlevel == CONTEXT_SYSTEM && $filearea === 'globalicon') {
+        if (!empty($CFG->forcelogin)) {
+            require_login();
+        }
+    } else {
+        return false;
     }
 
     $itemid = (int)array_shift($args);
@@ -423,6 +442,13 @@ function local_courseicons_pluginfile(
 
     if (!$file || $file->is_directory()) {
         return false;
+    }
+
+    // Isolate SVG responses in a strict CSP sandbox so embedded scripts can never execute on Moodle's origin.
+    $ext = strtolower(pathinfo($file->get_filename(), PATHINFO_EXTENSION));
+    if (($file->get_mimetype() === 'image/svg+xml' || $ext === 'svg') && !headers_sent()) {
+        header("Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+        header('X-Content-Type-Options: nosniff');
     }
 
     send_stored_file($file, 604800, 0, $forcedownload, $options);

@@ -18,7 +18,7 @@
  * Manage custom icons for course activities.
  *
  * @package    local_courseicons
- * @copyright  2026 Yeison Díaz
+ * @copyright  2026 EduPlugins Studio
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
@@ -26,6 +26,7 @@ declare(strict_types=1);
 
 require_once('../../config.php');
 require_once($CFG->libdir . '/filelib.php');
+require_once($CFG->dirroot . '/course/lib.php');
 
 use local_courseicons\form\icon_upload_form;
 
@@ -41,18 +42,24 @@ require_login($course);
 $context = context_course::instance($course->id);
 require_capability('local/courseicons:manage', $context);
 
+$installedmods = core_component::get_plugin_list('mod');
+if (!empty($defmodname) && !isset($installedmods[$defmodname])) {
+    throw new \moodle_exception('invalidrecord');
+}
+
 $url = new moodle_url('/local/courseicons/manage.php', ['id' => $course->id]);
 $PAGE->set_url($url);
 $PAGE->set_context($context);
 $PAGE->set_pagelayout('admin');
 $PAGE->set_title(get_string('manageicons', 'local_courseicons'));
-$PAGE->set_heading($course->fullname);
+$PAGE->set_heading(format_string($course->fullname, true, ['context' => $context]));
 
 if ($action === 'delete') {
     require_sesskey();
     $delcmid = required_param('delcmid', PARAM_INT);
-    $DB->delete_records('local_courseicons', ['cmid' => $delcmid]);
-    $modcontext = context_module::instance($delcmid);
+    $delcm = get_coursemodule_from_id('', $delcmid, $course->id, false, MUST_EXIST);
+    $DB->delete_records('local_courseicons', ['courseid' => $course->id, 'cmid' => $delcm->id]);
+    $modcontext = context_module::instance($delcm->id);
     $fs = get_file_storage();
     $fs->delete_area_files($modcontext->id, 'local_courseicons', 'activityicon', 0);
 
@@ -83,12 +90,42 @@ if ($action === 'delete') {
     );
 } else if ($action === 'bulkdelete' || $action === 'bulkuploadform') {
     require_sesskey();
-    $cmids = optional_param_array('cmids', [], PARAM_INT);
+    $rawcmids = optional_param_array('cmids', [], PARAM_INT);
+    $orderedcmidsraw = optional_param('orderedcmids', '', PARAM_SEQUENCE);
+    if ($orderedcmidsraw !== '' && !empty($rawcmids)) {
+        $orderedids = array_values(array_filter(array_map('intval', explode(',', $orderedcmidsraw))));
+        $checkedmap = array_flip(array_map('intval', $rawcmids));
+        $prioritized = [];
+        $seen = [];
+        foreach ($orderedids as $oid) {
+            if (isset($checkedmap[$oid]) && !isset($seen[$oid])) {
+                $prioritized[] = $oid;
+                $seen[$oid] = true;
+            }
+        }
+        foreach ($rawcmids as $rcmid) {
+            $rcmid = (int)$rcmid;
+            if ($rcmid > 0 && !isset($seen[$rcmid])) {
+                $prioritized[] = $rcmid;
+                $seen[$rcmid] = true;
+            }
+        }
+        $rawcmids = $prioritized;
+    }
+    $cmids = [];
+    foreach ($rawcmids as $candidatecmid) {
+        if ($candidatecmid > 0) {
+            $validcm = get_coursemodule_from_id('', (int)$candidatecmid, $course->id, false, MUST_EXIST);
+            $cmids[] = (int)$validcm->id;
+        }
+    }
+    $cmids = array_values(array_unique($cmids));
+
     if (!empty($cmids)) {
         if ($action === 'bulkdelete') {
             $fs = get_file_storage();
             foreach ($cmids as $delcmid) {
-                $DB->delete_records('local_courseicons', ['cmid' => $delcmid]);
+                $DB->delete_records('local_courseicons', ['courseid' => $course->id, 'cmid' => $delcmid]);
                 $modcontext = context_module::instance($delcmid);
                 $fs->delete_area_files($modcontext->id, 'local_courseicons', 'activityicon', 0);
             }
@@ -112,6 +149,9 @@ if ($action === 'delete') {
     if (!empty($defmodnames)) {
         $fs = get_file_storage();
         foreach ($defmodnames as $dmodname) {
+            if (!isset($installedmods[$dmodname])) {
+                continue;
+            }
             if ($defrecord = $DB->get_record('local_courseicons_def', ['courseid' => $course->id, 'modname' => $dmodname])) {
                 $DB->delete_records('local_courseicons_def', ['id' => $defrecord->id]);
                 $fs->delete_area_files($context->id, 'local_courseicons', 'defaulticon', $defrecord->id);
@@ -137,33 +177,51 @@ if ($action === 'bulkuploadform' && !empty($cmids) && is_array($cmids)) {
     $bulkcmids = implode(',', $cmids);
 }
 
-if ($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) {
+$cmidslist = [];
+if (!empty($bulkcmids)) {
+    foreach (explode(',', $bulkcmids) as $rawid) {
+        $cid = (int)$rawid;
+        if ($cid > 0) {
+            $validcm = get_coursemodule_from_id('', $cid, $course->id, false, MUST_EXIST);
+            $cmidslist[] = (int)$validcm->id;
+        }
+    }
+    $cmidslist = array_values(array_unique($cmidslist));
+    $bulkcmids = implode(',', $cmidslist);
+}
+
+if ($cmid > 0 || !empty($cmidslist) || !empty($defmodname)) {
+    $defrecord = false;
+    $bulkactivities = [];
+    $draftsourceitemid = null;
     if (!empty($defmodname)) {
         $defrecord = $DB->get_record('local_courseicons_def', ['courseid' => $course->id, 'modname' => $defmodname]);
-        if (!$defrecord) {
-            $defrecord = new \stdClass();
-            $defrecord->courseid = $course->id;
-            $defrecord->modname = $defmodname;
-            $defrecord->timecreated = time();
-            $defrecord->timemodified = time();
-            $defrecord->id = $DB->insert_record('local_courseicons_def', $defrecord);
-        }
         $modcontext = $context;
         $filearea = 'defaulticon';
-        $fileitemid = $defrecord->id;
-        $modname = get_string('pluginname', 'mod_' . $defmodname);
-    } else if (!empty($bulkcmids)) {
-        $cmidslist = explode(',', $bulkcmids);
+        $fileitemid = $defrecord ? (int)$defrecord->id : null;
+        $draftsourceitemid = $fileitemid;
+        $modname = format_string(get_string('pluginname', 'mod_' . $defmodname), true, ['context' => $context]);
+    } else if (!empty($cmidslist)) {
         $modcontext = context_module::instance($cmidslist[0]);
         $filearea = 'activityicon';
         $fileitemid = 0;
+        $draftsourceitemid = null;
         $modname = get_string('uploadiconbulk', 'local_courseicons', count($cmidslist));
+        foreach ($cmidslist as $bcmid) {
+            $bcm = get_coursemodule_from_id('', $bcmid, $course->id, false, MUST_EXIST);
+            $bcmcontext = context_module::instance($bcm->id);
+            $bulkactivities[] = [
+                'cmid' => (int)$bcm->id,
+                'name' => format_string($bcm->name, true, ['context' => $bcmcontext]),
+            ];
+        }
     } else {
         $cm = get_coursemodule_from_id('', $cmid, $course->id, false, MUST_EXIST);
-        $modcontext = context_module::instance($cmid);
+        $modcontext = context_module::instance($cm->id);
         $filearea = 'activityicon';
         $fileitemid = 0;
-        $modname = $cm->name;
+        $draftsourceitemid = 0;
+        $modname = format_string($cm->name, true, ['context' => $modcontext]);
     }
 
     $draftitemid = file_get_submitted_draft_itemid('iconfile_filemanager');
@@ -173,23 +231,37 @@ if ($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) {
         $modcontext->id,
         'local_courseicons',
         $filearea,
-        $fileitemid,
+        $draftsourceitemid,
         $fileopts
     );
 
     $formdata = [
         'id' => $course->id,
         'cmid' => $cmid,
-        'bulkcmids' => $bulkcmids ?? '',
-        'defmodname' => $defmodname ?? '',
+        'bulkcmids' => $bulkcmids,
+        'defmodname' => $defmodname,
         'iconfile_filemanager' => $draftitemid,
     ];
+
+    if (count($cmidslist) > 1) {
+        $seqdraftitemid = file_get_submitted_draft_itemid('iconfiles_seq_filemanager');
+        file_prepare_draft_area(
+            $seqdraftitemid,
+            $context->id,
+            'local_courseicons',
+            'activityicon',
+            null,
+            ['subdirs' => 0, 'maxfiles' => count($cmidslist)]
+        );
+        $formdata['iconfiles_seq_filemanager'] = $seqdraftitemid;
+    }
 
     $mform = new icon_upload_form($url, [
         'courseid' => $course->id,
         'cmid' => $cmid,
-        'bulkcmids' => $bulkcmids ?? '',
-        'defmodname' => $defmodname ?? '',
+        'bulkcmids' => $bulkcmids,
+        'bulkactivities' => $bulkactivities,
+        'defmodname' => $defmodname,
         'modname' => $modname,
     ]);
 
@@ -205,17 +277,20 @@ if ($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) {
         redirect($redirecturl);
     } else if ($data = $mform->get_data()) {
         if (!empty($data->deleteicon)) {
-            if (!empty($bulkcmids)) {
-                $cmidslist = explode(',', $bulkcmids);
-                $fs = get_file_storage();
+            $fs = get_file_storage();
+            if (!empty($defmodname)) {
+                if ($defrecord) {
+                    $DB->delete_records('local_courseicons_def', ['id' => $defrecord->id]);
+                    $fs->delete_area_files($context->id, 'local_courseicons', 'defaulticon', $defrecord->id);
+                }
+            } else if (!empty($cmidslist)) {
                 foreach ($cmidslist as $delcmid) {
-                    $DB->delete_records('local_courseicons', ['cmid' => $delcmid]);
+                    $DB->delete_records('local_courseicons', ['courseid' => $course->id, 'cmid' => $delcmid]);
                     $delcontext = context_module::instance($delcmid);
                     $fs->delete_area_files($delcontext->id, 'local_courseicons', 'activityicon', 0);
                 }
             } else {
-                $DB->delete_records('local_courseicons', ['cmid' => $cmid]);
-                $fs = get_file_storage();
+                $DB->delete_records('local_courseicons', ['courseid' => $course->id, 'cmid' => $cmid]);
                 $fs->delete_area_files($modcontext->id, 'local_courseicons', 'activityicon', 0);
             }
 
@@ -234,104 +309,317 @@ if ($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) {
                 \core\output\notification::NOTIFY_SUCCESS
             );
         } else {
-            $activetab = $data->active_tab ?? 'upload';
-            $libraryicon = $data->library_icon ?? '';
-            $saved = false;
-
-            if ($activetab === 'library' && !empty($libraryicon)) {
-                $libraryicon = clean_param($libraryicon, PARAM_FILE);
-                $filepath = $CFG->dirroot . '/local/courseicons/pix/library/' . $libraryicon;
-                $realbase = realpath($CFG->dirroot . '/local/courseicons/pix/library');
-                $realfile = realpath($filepath);
-
-                if ($realfile !== false && strpos($realfile, $realbase) === 0 && file_exists($realfile)) {
-                    $fs = get_file_storage();
-                    $fs->delete_area_files($modcontext->id, 'local_courseicons', $filearea, $fileitemid);
-
-                    $filerecord = [
-                        'contextid' => $modcontext->id,
-                        'component' => 'local_courseicons',
-                        'filearea'  => $filearea,
-                        'itemid'    => $fileitemid,
-                        'filepath'  => '/',
-                        'filename'  => $libraryicon,
-                    ];
-                    $fs->create_file_from_pathname($filerecord, $realfile);
-                    $saved = true;
-                }
-            }
-
-            if (!$saved) {
-                $fileopts = ['subdirs' => 0, 'maxfiles' => 1];
-                file_save_draft_area_files(
-                    $data->iconfile_filemanager,
-                    $modcontext->id,
-                    'local_courseicons',
-                    $filearea,
-                    $fileitemid,
-                    $fileopts
-                );
-            }
-
-            $fs = get_file_storage();
-
-            // Optimize the newly uploaded image immediately.
-            \local_courseicons\image_optimizer::optimize_area_files(
-                $modcontext->id,
-                'local_courseicons',
-                $filearea,
-                $fileitemid
-            );
-
-            if (!empty($defmodname)) {
+            // Ensure default icon record exists only upon validated POST submission.
+            if (!empty($defmodname) && !$defrecord) {
+                $defrecord = new \stdClass();
+                $defrecord->courseid = $course->id;
+                $defrecord->modname = $defmodname;
+                $defrecord->timecreated = time();
                 $defrecord->timemodified = time();
-                $DB->update_record('local_courseicons_def', $defrecord);
-            } else if (!empty($bulkcmids)) {
-                $cmidslist = explode(',', $bulkcmids);
-                $files = $fs->get_area_files($modcontext->id, 'local_courseicons', 'activityicon', 0, 'id', false);
-                $sourcefile = !empty($files) ? reset($files) : null;
+                $defrecord->id = $DB->insert_record('local_courseicons_def', $defrecord);
+                $fileitemid = (int)$defrecord->id;
+            }
 
-                foreach ($cmidslist as $savecmid) {
-                    $savecontext = context_module::instance($savecmid);
+            $activetab = $data->active_tab ?? 'upload';
+            $issequence = !empty($cmidslist) && count($cmidslist) > 1 && ($data->bulk_mode ?? 'same') === 'sequence';
 
-                    if ($savecmid != $cmidslist[0] && $sourcefile) {
+            if ($issequence) {
+                $fs = get_file_storage();
+                $assignedsources = [];
+
+                if ($activetab === 'library') {
+                    $seqicons = json_decode((string)($data->library_icons_seq ?? '[]'), true);
+                    $allowedexts = ['svg', 'png', 'jpg', 'jpeg', 'gif'];
+                    $realbase = realpath($CFG->dirroot . '/local/courseicons/pix/library');
+
+                    if (is_array($seqicons) && count($seqicons) === count($cmidslist) && $realbase !== false) {
+                        foreach ($seqicons as $rawicon) {
+                            if (!is_string($rawicon)) {
+                                $assignedsources = [];
+                                break;
+                            }
+                            $iconfile = clean_param($rawicon, PARAM_FILE);
+                            $ext = strtolower(pathinfo($iconfile, PATHINFO_EXTENSION));
+                            $realfile = ($iconfile !== '' && $iconfile === $rawicon)
+                                ? realpath($CFG->dirroot . '/local/courseicons/pix/library/' . $iconfile)
+                                : false;
+
+                            if (
+                                $realfile !== false &&
+                                strpos($realfile, $realbase . DIRECTORY_SEPARATOR) === 0 &&
+                                in_array($ext, $allowedexts, true) &&
+                                is_file($realfile)
+                            ) {
+                                $assignedsources[] = [
+                                    'type' => 'path',
+                                    'path' => $realfile,
+                                    'filename' => $iconfile,
+                                ];
+                            } else {
+                                $assignedsources = [];
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    $usercontext = context_user::instance($USER->id);
+                    $draftfiles = $fs->get_area_files(
+                        $usercontext->id,
+                        'user',
+                        'draft',
+                        (int)($data->iconfiles_seq_filemanager ?? 0),
+                        'id',
+                        false
+                    );
+
+                    $filesbyname = [];
+                    foreach ($draftfiles as $draftfile) {
+                        $filesbyname[$draftfile->get_filename()] = $draftfile;
+                    }
+
+                    $orderedfiles = [];
+                    $usednames = [];
+                    $userorder = json_decode((string)($data->upload_sequence_order ?? '[]'), true);
+                    if (is_array($userorder)) {
+                        foreach ($userorder as $uname) {
+                            if (is_string($uname) && isset($filesbyname[$uname]) && !isset($usednames[$uname])) {
+                                $orderedfiles[] = $filesbyname[$uname];
+                                $usednames[$uname] = true;
+                            }
+                        }
+                    }
+
+                    $remaining = [];
+                    foreach ($filesbyname as $fname => $dfile) {
+                        if (!isset($usednames[$fname])) {
+                            $remaining[] = $dfile;
+                        }
+                    }
+                    usort($remaining, static function ($a, $b) {
+                        return strnatcasecmp($a->get_filename(), $b->get_filename());
+                    });
+                    $orderedfiles = array_merge($orderedfiles, $remaining);
+
+                    if (count($orderedfiles) === count($cmidslist)) {
+                        foreach ($orderedfiles as $sourcefile) {
+                            $assignedsources[] = [
+                                'type' => 'stored',
+                                'file' => $sourcefile,
+                                'filename' => $sourcefile->get_filename(),
+                            ];
+                        }
+                    }
+                }
+
+                if (count($assignedsources) === count($cmidslist)) {
+                    $now = time();
+                    foreach ($cmidslist as $idx => $savecmid) {
+                        $savecontext = context_module::instance($savecmid);
                         $fs->delete_area_files($savecontext->id, 'local_courseicons', 'activityicon', 0);
+
+                        $source = $assignedsources[$idx];
                         $filerecord = [
                             'contextid' => $savecontext->id,
                             'component' => 'local_courseicons',
                             'filearea'  => 'activityicon',
                             'itemid'    => 0,
                             'filepath'  => '/',
-                            'filename'  => $sourcefile->get_filename(),
+                            'filename'  => $source['filename'],
                         ];
-                        $fs->create_file_from_storedfile($filerecord, $sourcefile);
-                    }
 
-                    $record = new stdClass();
-                    $record->courseid = $course->id;
-                    $record->cmid = $savecmid;
-                    $record->timemodified = time();
+                        if ($source['type'] === 'path') {
+                            $fs->create_file_from_pathname($filerecord, $source['path']);
+                        } else {
+                            $fs->create_file_from_storedfile($filerecord, $source['file']);
+                        }
 
-                    if ($existing = $DB->get_record('local_courseicons', ['cmid' => $savecmid])) {
-                        $record->id = $existing->id;
-                        $DB->update_record('local_courseicons', $record);
-                    } else {
-                        $record->timecreated = time();
-                        $DB->insert_record('local_courseicons', $record);
+                        \local_courseicons\image_optimizer::optimize_area_files(
+                            $savecontext->id,
+                            'local_courseicons',
+                            'activityicon',
+                            0
+                        );
+
+                        $savedfiles = $fs->get_area_files(
+                            $savecontext->id,
+                            'local_courseicons',
+                            'activityicon',
+                            0,
+                            'id',
+                            false
+                        );
+                        if (!empty($savedfiles)) {
+                            $record = new stdClass();
+                            $record->courseid = $course->id;
+                            $record->cmid = $savecmid;
+                            $record->timemodified = $now;
+
+                            $existing = $DB->get_record('local_courseicons', [
+                                'courseid' => $course->id,
+                                'cmid' => $savecmid,
+                            ]);
+                            if ($existing) {
+                                $record->id = $existing->id;
+                                $DB->update_record('local_courseicons', $record);
+                            } else {
+                                $record->timecreated = $now;
+                                $DB->insert_record('local_courseicons', $record);
+                            }
+                        } else {
+                            $DB->delete_records('local_courseicons', [
+                                'courseid' => $course->id,
+                                'cmid' => $savecmid,
+                            ]);
+                        }
                     }
                 }
             } else {
-                $record = new stdClass();
-                $record->courseid = $course->id;
-                $record->cmid = $cmid;
-                $record->timemodified = time();
+                $fs = get_file_storage();
+                $libraryicon = $data->library_icon ?? '';
+                $saved = false;
 
-                if ($existing = $DB->get_record('local_courseicons', ['cmid' => $cmid])) {
-                    $record->id = $existing->id;
-                    $DB->update_record('local_courseicons', $record);
+                if ($activetab === 'library') {
+                    if (!empty($libraryicon)) {
+                        $libraryicon = clean_param($libraryicon, PARAM_FILE);
+                        $allowedexts = ['svg', 'png', 'jpg', 'jpeg', 'gif'];
+                        $ext = strtolower(pathinfo($libraryicon, PATHINFO_EXTENSION));
+                        $realbase = realpath($CFG->dirroot . '/local/courseicons/pix/library');
+                        $realfile = ($libraryicon !== '' && $realbase !== false)
+                            ? realpath($CFG->dirroot . '/local/courseicons/pix/library/' . $libraryicon)
+                            : false;
+
+                        if (
+                            $realbase !== false &&
+                            $realfile !== false &&
+                            strpos($realfile, $realbase . DIRECTORY_SEPARATOR) === 0 &&
+                            in_array($ext, $allowedexts, true) &&
+                            is_file($realfile)
+                        ) {
+                            $fs->delete_area_files($modcontext->id, 'local_courseicons', $filearea, $fileitemid);
+
+                            $filerecord = [
+                                'contextid' => $modcontext->id,
+                                'component' => 'local_courseicons',
+                                'filearea'  => $filearea,
+                                'itemid'    => $fileitemid,
+                                'filepath'  => '/',
+                                'filename'  => $libraryicon,
+                            ];
+                            $fs->create_file_from_pathname($filerecord, $realfile);
+                            $saved = true;
+                        }
+                    }
                 } else {
-                    $record->timecreated = time();
-                    $DB->insert_record('local_courseicons', $record);
+                    $usercontext = context_user::instance($USER->id);
+                    $draftfiles = $fs->get_area_files(
+                        $usercontext->id,
+                        'user',
+                        'draft',
+                        (int)($data->iconfile_filemanager ?? 0),
+                        'id',
+                        false
+                    );
+                    if (!empty($draftfiles)) {
+                        $fileopts = ['subdirs' => 0, 'maxfiles' => 1];
+                        file_save_draft_area_files(
+                            $data->iconfile_filemanager,
+                            $modcontext->id,
+                            'local_courseicons',
+                            $filearea,
+                            $fileitemid,
+                            $fileopts
+                        );
+                        $saved = true;
+                    }
+                }
+
+                if ($saved) {
+                    // Optimize raster images and sanitize SVGs immediately.
+                    \local_courseicons\image_optimizer::optimize_area_files(
+                        $modcontext->id,
+                        'local_courseicons',
+                        $filearea,
+                        $fileitemid
+                    );
+
+                    $savedfiles = $fs->get_area_files($modcontext->id, 'local_courseicons', $filearea, $fileitemid, 'id', false);
+                    $sourcefile = !empty($savedfiles) ? reset($savedfiles) : null;
+
+                    if (!empty($defmodname)) {
+                        if ($sourcefile) {
+                            $defrecord->timemodified = time();
+                            $DB->update_record('local_courseicons_def', $defrecord);
+                        } else if ($defrecord) {
+                            $DB->delete_records('local_courseicons_def', ['id' => $defrecord->id]);
+                        }
+                    } else if (!empty($cmidslist)) {
+                        if ($sourcefile) {
+                            $now = time();
+                            foreach ($cmidslist as $savecmid) {
+                                $savecontext = context_module::instance($savecmid);
+
+                                if ($savecmid != $cmidslist[0]) {
+                                    $fs->delete_area_files($savecontext->id, 'local_courseicons', 'activityicon', 0);
+                                    $filerecord = [
+                                        'contextid' => $savecontext->id,
+                                        'component' => 'local_courseicons',
+                                        'filearea'  => 'activityicon',
+                                        'itemid'    => 0,
+                                        'filepath'  => '/',
+                                        'filename'  => $sourcefile->get_filename(),
+                                    ];
+                                    $fs->create_file_from_storedfile($filerecord, $sourcefile);
+                                }
+
+                                $record = new stdClass();
+                                $record->courseid = $course->id;
+                                $record->cmid = $savecmid;
+                                $record->timemodified = $now;
+
+                                $existing = $DB->get_record('local_courseicons', [
+                                    'courseid' => $course->id,
+                                    'cmid' => $savecmid,
+                                ]);
+                                if ($existing) {
+                                    $record->id = $existing->id;
+                                    $DB->update_record('local_courseicons', $record);
+                                } else {
+                                    $record->timecreated = $now;
+                                    $DB->insert_record('local_courseicons', $record);
+                                }
+                            }
+                        }
+                    } else {
+                        if ($sourcefile) {
+                            $record = new stdClass();
+                            $record->courseid = $course->id;
+                            $record->cmid = $cmid;
+                            $record->timemodified = time();
+
+                            $existing = $DB->get_record('local_courseicons', ['courseid' => $course->id, 'cmid' => $cmid]);
+                            if ($existing) {
+                                $record->id = $existing->id;
+                                $DB->update_record('local_courseicons', $record);
+                            } else {
+                                $record->timecreated = time();
+                                $DB->insert_record('local_courseicons', $record);
+                            }
+                        } else {
+                            $DB->delete_records('local_courseicons', ['courseid' => $course->id, 'cmid' => $cmid]);
+                        }
+                    }
+                } else if (!empty($defmodname) && $defrecord) {
+                    $existingfiles = $fs->get_area_files(
+                        $modcontext->id,
+                        'local_courseicons',
+                        $filearea,
+                        $fileitemid,
+                        'id',
+                        false
+                    );
+                    if (empty($existingfiles)) {
+                        $DB->delete_records('local_courseicons_def', ['id' => $defrecord->id]);
+                    }
                 }
             }
 
@@ -356,12 +644,13 @@ if ($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) {
 echo $OUTPUT->header();
 echo $OUTPUT->heading(get_string('manageicons', 'local_courseicons'));
 
-if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
+if (($cmid > 0 || !empty($cmidslist) || !empty($defmodname)) && isset($mform)) {
     echo $OUTPUT->box_start('generalbox');
     $mform->display();
     echo $OUTPUT->box_end();
 } else {
     $modinfo = get_fast_modinfo($course);
+    $courseformat = course_get_format($course);
 
     // Get full records to have the modification date (timemodified).
     $customicons = $DB->get_records('local_courseicons', ['courseid' => $course->id], '', 'cmid, id, timemodified');
@@ -370,17 +659,51 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
     // PHPCS: Extract strings outside loops to optimize memory.
     $strcustomized = get_string('customized', 'local_courseicons');
     $strdefault = get_string('default', 'local_courseicons');
-    $strediticon = get_string('editicon', 'local_courseicons');
+
+    // Retrieve and cache section names.
+    $sectionnames = [];
+    foreach ($modinfo->get_section_info_all() as $snum => $sinfo) {
+        $sectionnames[$snum] = $courseformat->get_section_name($sinfo);
+    }
+
+    // Order activities according to course sections and sequence.
+    $orderedmodules = [];
+    $processedcmids = [];
+    foreach ($modinfo->get_section_info_all() as $snum => $sinfo) {
+        if (!empty($modinfo->sections[$snum])) {
+            foreach ($modinfo->sections[$snum] as $scmid) {
+                if (isset($modinfo->cms[$scmid])) {
+                    $orderedmodules[] = $modinfo->cms[$scmid];
+                    $processedcmids[$scmid] = true;
+                }
+            }
+        }
+    }
+    foreach ($modinfo->cms as $scmid => $module) {
+        if (!isset($processedcmids[$scmid])) {
+            $orderedmodules[] = $module;
+        }
+    }
 
     $modnames = [];
-    foreach ($modinfo->cms as $module) {
+    $sectionhasactivities = [];
+    foreach ($orderedmodules as $module) {
         $ignoredmodules = ['label', 'subsection', 'qbank', 'questionbank', 'course_questionbank'];
         if (in_array($module->modname, $ignoredmodules) || !$module->has_view()) {
             continue;
         }
         $modnames[$module->modname] = get_string('pluginname', 'mod_' . $module->modname);
+        $sectionhasactivities[$module->sectionnum] = true;
     }
     asort($modnames);
+
+    $sectionoptions = ['all' => get_string('allsections', 'local_courseicons')];
+    foreach ($modinfo->get_section_info_all() as $snum => $sinfo) {
+        if (!empty($sectionhasactivities[$snum])) {
+            $sname = $sectionnames[$snum] ?? $courseformat->get_section_name($sinfo);
+            $sectionoptions[$snum] = format_string($sname, true, ['context' => $context]);
+        }
+    }
 
     // Output the Tabs Navigation.
     $defaultactive = ($tab === 'default') ? 'active' : '';
@@ -388,7 +711,6 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
     $individualactive = ($tab === 'individual') ? 'active' : '';
     $individualselected = ($tab === 'individual') ? 'true' : 'false';
 
-    // Output the Tabs Navigation.
     echo html_writer::start_tag('ul', ['class' => 'nav nav-tabs mb-4', 'id' => 'iconTabs', 'role' => 'tablist']);
     echo html_writer::start_tag('li', ['class' => 'nav-item', 'role' => 'presentation']);
     echo html_writer::tag('button', get_string('defaulticons', 'local_courseicons'), [
@@ -433,24 +755,33 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
     echo $OUTPUT->heading(get_string('defaulticons', 'local_courseicons'), 3);
     echo html_writer::tag('p', get_string('defaulticonscoursedesc', 'local_courseicons'), ['class' => 'text-muted']);
 
+    $thdefselect = new html_table_cell(html_writer::empty_tag('input', [
+        'type' => 'checkbox',
+        'id' => 'courseicons-select-all-def',
+        'title' => get_string('selectall'),
+        'class' => 'm-0',
+    ]));
+    $thdefselect->style = 'background-color: #f5f9fd;';
+
+    $thdeftypes = new html_table_cell(get_string('activitytypes', 'local_courseicons'));
+    $thdeftypes->style = 'background-color: #f5f9fd;';
+
+    $thdefprev = new html_table_cell(get_string('preview', 'local_courseicons'));
+    $thdefprev->style = 'background-color: #f5f9fd;';
+
+    $thdefcurr = new html_table_cell(get_string('currenticon', 'local_courseicons'));
+    $thdefcurr->style = 'background-color: #f5f9fd;';
+
+    $thdefact = new html_table_cell(html_writer::span(get_string('actions'), 'accesshide'));
+    $thdefact->style = 'background-color: #f5f9fd;';
+
     $deftable = new html_table();
-    $deftable->head = [
-        html_writer::empty_tag('input', [
-            'type' => 'checkbox',
-            'id' => 'courseicons-select-all-def',
-            'title' => get_string('selectall'),
-            'class' => 'm-0',
-        ]),
-        get_string('activitytypes', 'local_courseicons'),
-        get_string('preview', 'local_courseicons'),
-        get_string('currenticon', 'local_courseicons'),
-        html_writer::span(get_string('actions'), 'sr-only'),
-    ];
+    $deftable->head = [$thdefselect, $thdeftypes, $thdefprev, $thdefcurr, $thdefact];
     $deftable->attributes['class'] = 'generaltable table table-hover align-middle';
 
     foreach ($modnames as $mname => $pluginname) {
         $previewhtml = '';
-        $actionhtml = '';
+        $hascustom = 0;
 
         $actionmenu = new action_menu();
         $actionmenu->set_menu_trigger($OUTPUT->pix_icon('i/moremenu', get_string('actions')));
@@ -473,6 +804,7 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
             $files = $fs->get_area_files($context->id, 'local_courseicons', 'defaulticon', $defrecord->id, 'id', false);
 
             if (!empty($files)) {
+                $hascustom = 1;
                 $file = reset($files);
                 $murl = moodle_url::make_pluginfile_url(
                     $context->id,
@@ -487,6 +819,8 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
                     'src' => $murl->out(false),
                     'alt' => get_string('defaulticons', 'local_courseicons'),
                     'style' => 'width: 36px; height: 36px; object-fit: contain;',
+                    'loading' => 'lazy',
+                    'decoding' => 'async',
                 ]);
 
                 $delurl = new moodle_url('/local/courseicons/manage.php', [
@@ -500,10 +834,15 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
                     $delurl,
                     new pix_icon('t/delete', get_string('delete')),
                     get_string('delete'),
-                    ['data-confirm' => get_string('deleteiconconfirm', 'local_courseicons'), 'class' => 'text-danger']
+                    [
+                        'data-confirm' => get_string('deleteiconconfirm', 'local_courseicons'),
+                        'class' => 'text-danger courseicons-delete-single',
+                    ]
                 ));
             }
-        } else {
+        }
+
+        if (!$hascustom) {
             $previewhtml = $OUTPUT->pix_icon(
                 'monologo',
                 '',
@@ -512,9 +851,6 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
             );
         }
 
-        $hascustom = isset($defaulticons[$mname]) ? 1 : 0;
-
-        $statushtml = '';
         if ($hascustom) {
             $statushtml = html_writer::span(get_string('customized', 'local_courseicons'), 'badge bg-success text-white');
         } else {
@@ -532,12 +868,14 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
         $actionhtml = $OUTPUT->render($actionmenu);
 
         $modicon = $OUTPUT->pix_icon('monologo', '', $mname, ['class' => 'icon']);
-        $modnamecell = $modicon . ' ' . format_string($pluginname);
+        $modnamecell = $modicon . ' ' . format_string($pluginname, true, ['context' => $context]);
 
         $cellaction = new html_table_cell($actionhtml);
         $cellaction->attributes['class'] = 'text-end';
 
         $row = new html_table_row([$checkboxhtml, $modnamecell, $previewhtml, $statushtml, $cellaction]);
+        $row->style = 'background-color: #ffffff;';
+        $row->attributes['class'] = 'courseicons-def-row';
         $deftable->data[] = $row;
     }
 
@@ -582,7 +920,7 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
     echo $OUTPUT->heading(get_string('individualicons', 'local_courseicons'), 3);
 
     echo html_writer::start_div('row mb-3');
-    echo html_writer::start_div('col-md-6 col-sm-12 mb-2');
+    echo html_writer::start_div('col-md-4 col-sm-12 mb-2');
     echo html_writer::empty_tag('input', [
         'type' => 'text',
         'id' => 'courseicons-search',
@@ -591,7 +929,14 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
     ]);
     echo html_writer::end_div();
 
-    echo html_writer::start_div('col-md-6 col-sm-12');
+    echo html_writer::start_div('col-md-4 col-sm-12 mb-2');
+    echo html_writer::select($sectionoptions, 'sectionfilter', 'all', false, [
+        'id' => 'courseicons-section-filter',
+        'class' => 'form-control custom-select form-select',
+    ]);
+    echo html_writer::end_div();
+
+    echo html_writer::start_div('col-md-4 col-sm-12 mb-2');
     $filteroptions = ['all' => get_string('alltypes', 'local_courseicons')] + $modnames;
     echo html_writer::select($filteroptions, 'filter', 'all', false, [
         'id' => 'courseicons-filter',
@@ -600,38 +945,60 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
     echo html_writer::end_div();
     echo html_writer::end_div();
 
+    $thselect = new html_table_cell(html_writer::empty_tag('input', [
+        'type' => 'checkbox',
+        'id' => 'courseicons-select-all',
+        'title' => get_string('selectall'),
+        'class' => 'm-0',
+    ]));
+    $thselect->style = 'background-color: #f5f9fd;';
+
+    $thmod = new html_table_cell(get_string('modulename', 'local_courseicons'));
+    $thmod->style = 'background-color: #f5f9fd;';
+
+    $thprev = new html_table_cell(get_string('preview', 'local_courseicons'));
+    $thprev->style = 'background-color: #f5f9fd;';
+
+    $thcurr = new html_table_cell(get_string('currenticon', 'local_courseicons'));
+    $thcurr->style = 'background-color: #f5f9fd;';
+
+    $thact = new html_table_cell(html_writer::span(get_string('actions'), 'accesshide'));
+    $thact->style = 'background-color: #f5f9fd;';
+
     $table = new html_table();
-    $table->head = [
-        html_writer::empty_tag('input', [
-            'type' => 'checkbox',
-            'id' => 'courseicons-select-all',
-            'title' => get_string('selectall'),
-            'class' => 'm-0',
-        ]),
-        get_string('modulename', 'local_courseicons'),
-        get_string('preview', 'local_courseicons'),
-        get_string('currenticon', 'local_courseicons'),
-        html_writer::span(get_string('actions'), 'sr-only'),
-    ];
+    $table->head = [$thselect, $thmod, $thprev, $thcurr, $thact];
     $table->attributes['class'] = 'generaltable table table-hover align-middle';
 
-    foreach ($modinfo->cms as $module) {
-        // Ignore labels, subsections (M4.3+), question banks (M5.x+) or structural items.
+    $currentsection = null;
+    foreach ($orderedmodules as $module) {
         $ignoredmodules = ['label', 'subsection', 'qbank', 'questionbank', 'course_questionbank'];
         if (in_array($module->modname, $ignoredmodules) || !$module->has_view()) {
             continue;
         }
 
-        $previewhtml = '';
+        $sectionnum = $module->sectionnum;
+        $rawsectionname = $sectionnames[$sectionnum] ?? (get_string('section') . ' ' . $sectionnum);
+        $sectionname = format_string($rawsectionname, true, ['context' => $context]);
 
-        $hascustom = isset($customicons[$module->id]) ? 1 : 0;
-        $checkboxhtml = html_writer::empty_tag('input', [
-            'type' => 'checkbox',
-            'name' => 'cmids[]',
-            'value' => $module->id,
-            'class' => 'courseicons-bulk-checkbox m-0',
-            'data-hascustom' => $hascustom,
-        ]);
+        if ($currentsection !== $sectionnum) {
+            $currentsection = $sectionnum;
+            $iconfolder = '<i class="fa fa-folder-open courseicons-section-folder-icon me-2 mr-2" '
+                . 'style="color: #5cc0ed;" aria-hidden="true"></i>';
+            $headertitle = html_writer::tag('span', $sectionname, ['class' => 'fw-bold font-weight-bold text-dark']);
+            $headercell = new html_table_cell($iconfolder . $headertitle);
+            $headercell->colspan = 5;
+            $headercell->style = 'background-color: #f8f9fa; border-top: 2px solid #dee2e6; '
+                . 'border-bottom: 1px solid #dee2e6; padding: 0.75rem 1rem;';
+            $headercell->attributes['class'] = 'courseicons-section-heading-cell';
+            $headerrow = new html_table_row([$headercell]);
+            $headerrow->style = 'background-color: #f8f9fa;';
+            $headerrow->attributes['class'] = 'courseicons-section-header';
+            $headerrow->attributes['data-section'] = (string)$sectionnum;
+            $table->data[] = $headerrow;
+        }
+
+        $previewhtml = '';
+        $hascustom = 0;
 
         $actionmenu = new action_menu();
         $actionmenu->set_menu_trigger($OUTPUT->pix_icon('i/moremenu', get_string('actions')));
@@ -650,14 +1017,12 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
 
         if (isset($customicons[$module->id])) {
             $record = $customicons[$module->id];
-            $status = html_writer::span($strcustomized, 'badge badge-success bg-success text-white');
-
-            // Build the preview of the uploaded image.
             $modcontext = context_module::instance($module->id);
             $fs = get_file_storage();
             $files = $fs->get_area_files($modcontext->id, 'local_courseicons', 'activityicon', 0, 'id', false);
 
             if (!empty($files)) {
+                $hascustom = 1;
                 $file = reset($files);
                 $murl = moodle_url::make_pluginfile_url(
                     $modcontext->id,
@@ -667,11 +1032,13 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
                     '/',
                     $file->get_filename()
                 );
-                $murl->param('t', $record->timemodified); // To avoid caching.
+                $murl->param('t', $record->timemodified);
                 $previewhtml = html_writer::empty_tag('img', [
                     'src' => $murl->out(false),
                     'alt' => get_string('customiconpreview', 'local_courseicons'),
                     'style' => 'width: 36px; height: 36px; object-fit: contain;',
+                    'loading' => 'lazy',
+                    'decoding' => 'async',
                 ]);
 
                 $delurl = new moodle_url('/local/courseicons/manage.php', [
@@ -685,13 +1052,18 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
                     $delurl,
                     new pix_icon('t/delete', get_string('delete')),
                     get_string('delete'),
-                    ['data-confirm' => get_string('deleteiconconfirm', 'local_courseicons'), 'class' => 'text-danger']
+                    [
+                        'data-confirm' => get_string('deleteiconconfirm', 'local_courseicons'),
+                        'class' => 'text-danger courseicons-delete-single',
+                    ]
                 ));
             }
+        }
+
+        if ($hascustom) {
+            $status = html_writer::span($strcustomized, 'badge badge-success bg-success text-white');
         } else {
             $status = html_writer::span($strdefault, 'badge badge-secondary bg-secondary text-white');
-
-            // Show the default icon slightly opaque.
             $previewhtml = $OUTPUT->pix_icon(
                 'monologo',
                 '',
@@ -700,18 +1072,34 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
             );
         }
 
+        $checkboxhtml = html_writer::div(
+            html_writer::empty_tag('input', [
+                'type' => 'checkbox',
+                'name' => 'cmids[]',
+                'value' => $module->id,
+                'class' => 'courseicons-bulk-checkbox m-0',
+                'data-hascustom' => $hascustom,
+            ]) .
+            html_writer::span('', 'courseicons-order-badge d-none', ['aria-hidden' => 'true']),
+            'courseicons-select-cell'
+        );
+
         $actionhtml = $OUTPUT->render($actionmenu);
 
         $modicon = $OUTPUT->pix_icon('monologo', '', $module->modname, ['class' => 'icon']);
-        $modnamecell = $modicon . ' ' . format_string($module->name);
+        $formattedmodname = format_string($module->name, true, ['context' => context_module::instance($module->id)]);
+        $modnamecell = $modicon . ' ' . $formattedmodname;
 
         $cellaction = new html_table_cell($actionhtml);
         $cellaction->attributes['class'] = 'text-end';
 
         $row = new html_table_row([$checkboxhtml, $modnamecell, $previewhtml, $status, $cellaction]);
+        $row->style = 'background-color: #ffffff;';
         $row->attributes['class'] = 'courseicons-row';
         $row->attributes['data-modname'] = $module->modname;
-        $row->attributes['data-name'] = format_string($module->name);
+        $row->attributes['data-name'] = $formattedmodname;
+        $row->attributes['data-section'] = (string)$sectionnum;
+        $row->attributes['data-sectionname'] = $sectionname;
         $table->data[] = $row;
     }
 
@@ -727,6 +1115,12 @@ if (($cmid > 0 || !empty($bulkcmids) || !empty($defmodname)) && isset($mform)) {
         'name' => 'action',
         'id' => 'courseicons-bulk-action',
         'value' => 'bulkdelete',
+    ]);
+    echo html_writer::empty_tag('input', [
+        'type' => 'hidden',
+        'name' => 'orderedcmids',
+        'id' => 'courseicons-ordered-cmids',
+        'value' => '',
     ]);
 
     echo html_writer::table($table);
