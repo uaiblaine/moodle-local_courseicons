@@ -18,7 +18,7 @@
  * Event observers for local_courseicons.
  *
  * @package    local_courseicons
- * @copyright  2026 Yeison Díaz
+ * @copyright  2026 EduPlugins Studio
  * @license    http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 
@@ -26,7 +26,11 @@ defined('MOODLE_INTERNAL') || die();
 
 $observers = [
     [
-        'eventname'   => '\core\event\course_restored',
-        'callback'    => 'local_courseicons\hook_listener::course_restored',
+        'eventname'   => '\core\event\course_module_deleted',
+        'callback'    => 'local_courseicons\hook_listener::course_module_deleted',
+    ],
+    [
+        'eventname'   => '\core\event\course_deleted',
+        'callback'    => 'local_courseicons\hook_listener::course_deleted',
     ],
 ];
